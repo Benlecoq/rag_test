@@ -29,14 +29,22 @@ class JSONFormatter(logging.Formatter):
 
 
 def get_logger(name: str = "production-api") -> logging.Logger:
-    """Create a structured JSON logger."""
+    """Create a structured JSON logger. Logs go to stdout for the host to collect."""
     logger = logging.getLogger(name)
 
     if not logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(JSONFormatter())
         logger.addHandler(handler)
-        logger.setLevel(logging.INFO)
+        level = logging.INFO
+        try:
+            from app.config import get_settings
+
+            level_name = get_settings().log_level.upper()
+            level = getattr(logging, level_name, logging.INFO)
+        except Exception:
+            level = logging.INFO
+        logger.setLevel(level if isinstance(level, int) else logging.INFO)
 
     return logger
 

@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Corpus demo</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #1c1915;
+      --muted: #5c564c;
+      --line: #ddd6c8;
+      --paper: #f6f3ec;
+      --card: #fffdf8;
+      --accent: #0f5c4c;
+      --accent-soft: #e5f2ee;
+      --warn: #8a3d2f;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 17px/1.5 "Avenir Next", "Segoe UI", sans-serif;
+    }
+    main {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 40px 24px 64px;
+    }
+    h1 {
+      font-family: Palatino, "Palatino Linotype", "Iowan Old Style", Georgia, serif;
+      font-size: 40px;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+      margin: 0 0 8px;
+    }
+    .lede { color: var(--muted); max-width: 62ch; margin: 0 0 28px; }
+    ol.steps {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+      padding: 0;
+      margin: 0 0 32px;
+      list-style: none;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    ol.steps li { display: flex; gap: 8px; align-items: baseline; }
+    ol.steps span {
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(260px, 340px) 1fr;
+      gap: 28px;
+      align-items: start;
+    }
+    @media (max-width: 800px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    section {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 18px;
+    }
+    h2 {
+      font-size: 15px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      margin: 0 0 12px;
+      color: var(--muted);
+    }
+    .drop {
+      border: 1.5px dashed var(--line);
+      border-radius: 12px;
+      padding: 22px 16px;
+      text-align: center;
+      background: #fbfaf6;
+    }
+    .drop.over { border-color: var(--accent); background: var(--accent-soft); }
+    input[type="file"] { display: block; margin: 10px auto 0; max-width: 100%; }
+    label { display: block; font-size: 14px; color: var(--muted); margin: 14px 0 6px; }
+    input[type="url"], textarea {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font: inherit;
+      background: white;
+      color: inherit;
+    }
+    textarea { min-height: 110px; resize: vertical; }
+    .row { display: flex; gap: 16px; flex-wrap: wrap; margin: 10px 0; font-size: 14px; }
+    button {
+      background: var(--accent);
+      color: white;
+      border: 0;
+      border-radius: 999px;
+      padding: 10px 16px;
+      font: inherit;
+      cursor: pointer;
+    }
+    button.quiet {
+      background: transparent;
+      color: var(--warn);
+      padding: 0;
+    }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    .note { color: var(--muted); font-size: 14px; margin: 8px 0 0; }
+    .error { color: var(--warn); font-size: 14px; }
+    ul.files { list-style: none; padding: 0; margin: 14px 0 0; }
+    ul.files li {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 0;
+      border-top: 1px solid var(--line);
+      font-size: 15px;
+    }
+    a { color: var(--accent); }
+    .answer {
+      white-space: pre-wrap;
+      margin: 0;
+    }
+    .meta { color: var(--muted); font-size: 14px; margin-top: 12px; }
+    article.chunk {
+      border-top: 1px solid var(--line);
+      padding-top: 12px;
+      margin-top: 12px;
+    }
+    article.chunk p { margin: 6px 0 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Ask the corpus</h1>
+    <p class="lede">Drop a client’s files. The app chunks them, embeds them in Supabase, and answers only from the passages it retrieves.</p>
+    <ol class="steps">
+      <li><span>1</span> Check the question</li>
+      <li><span>2</span> Chunk and embed</li>
+      <li><span>3</span> Search keywords and meaning</li>
+      <li><span>4</span> Answer from those passages</li>
+    </ol>
+    <div class="layout">
+      <section>
+        <h2>Files</h2>
+        <form id="ingest">
+          <div class="drop" id="drop">
+            Drop pdf, txt, md, or py
+            <input id="files" type="file" accept=".pdf,.txt,.md,.py,application/pdf,text/plain,text/markdown" multiple>
+          </div>
+          <label for="url">Or one web page</label>
+          <input id="url" type="url" placeholder="https://example.com/guide">
+          <p class="note">Multi-query and compression stay off unless you turn them on. They add model calls.</p>
+          <button type="submit">Add to the corpus</button>
+          <p id="ingest-status" class="note"></p>
+        </form>
+        <ul class="files" id="file-list"></ul>
+      </section>
+      <section>
+        <h2>Question</h2>
+        <form id="ask">
+          <textarea id="question" placeholder="What does error E405 mean?"></textarea>
+          <div class="row">
+            <label><input id="multi" type="checkbox"> Multi-query</label>
+            <label><input id="compress" type="checkbox"> Compress context</label>
+          </div>
+          <button type="submit">Ask</button>
+        </form>
+        <p id="ask-status" class="note"></p>
+        <p id="answer" class="answer"></p>
+        <p id="mix" class="meta"></p>
+        <div id="chunks"></div>
+      </section>
+    </div>
+  </main>
+  <script>
+    const fileList = document.querySelector("#file-list");
+    const ingestStatus = document.querySelector("#ingest-status");
+    const askStatus = document.querySelector("#ask-status");
+    const drop = document.querySelector("#drop");
+    const fileInput = document.querySelector("#files");
+
+    function messageFrom(payload) {
+      if (!payload) return "Something went wrong.";
+      if (typeof payload.detail === "string") return payload.detail;
+      return "Check the form and try again.";
+    }
+
+    async function loadFiles() {
+      const response = await fetch("/documents");
+      const payload = await response.json();
+      fileList.replaceChildren();
+      for (const doc of payload.documents || []) {
+        const item = document.createElement("li");
+        const link = document.createElement("a");
+        link.href = doc.source;
+        link.textContent = doc.filename;
+        if (doc.source.startsWith("http")) link.target = "_blank";
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "quiet";
+        remove.textContent = "Remove";
+        remove.addEventListener("click", async () => {
+          remove.disabled = true;
+          const deleted = await fetch("/documents/" + doc.file_hash, { method: "DELETE" });
+          if (!deleted.ok) {
+            ingestStatus.textContent = messageFrom(await deleted.json());
+            remove.disabled = false;
+            return;
+          }
+          loadFiles();
+        });
+        item.append(link, remove);
+        fileList.append(item);
+      }
+    }
+
+    drop.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      drop.classList.add("over");
+    });
+    drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+    drop.addEventListener("drop", (event) => {
+      event.preventDefault();
+      drop.classList.remove("over");
+      fileInput.files = event.dataTransfer.files;
+    });
+
+    document.querySelector("#ingest").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      ingestStatus.className = "note";
+      ingestStatus.textContent = "Reading and embedding…";
+      const body = new FormData();
+      for (const file of fileInput.files) body.append("files", file);
+      const url = document.querySelector("#url").value.trim();
+      if (url) body.append("url", url);
+      const button = event.target.querySelector("button");
+      button.disabled = true;
+      try {
+        const response = await fetch("/ingest", { method: "POST", body });
+        let payload = {};
+        try {
+          payload = await response.json();
+        } catch (err) {
+          payload = { detail: "The upload failed before a result came back." };
+        }
+        if (!response.ok) {
+          ingestStatus.className = "error";
+          ingestStatus.textContent = messageFrom(payload);
+          return;
+        }
+        const names = payload.results.map((item) => item.filename + " (" + item.status.replaceAll("_", " ") + ")");
+        ingestStatus.textContent = names.join(", ");
+        fileInput.value = "";
+        document.querySelector("#url").value = "";
+        loadFiles();
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    document.querySelector("#ask").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const question = document.querySelector("#question").value.trim();
+      document.querySelector("#answer").textContent = "";
+      document.querySelector("#mix").textContent = "";
+      document.querySelector("#chunks").replaceChildren();
+      if (!question) {
+        askStatus.className = "error";
+        askStatus.textContent = "Ask a question first.";
+        return;
+      }
+      askStatus.className = "note";
+      askStatus.textContent = "Searching the corpus…";
+      const button = event.target.querySelector("button");
+      button.disabled = true;
+      try {
+        const response = await fetch("/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: question,
+            use_multi_query: document.querySelector("#multi").checked,
+            use_compression: document.querySelector("#compress").checked,
+          }),
+        });
+        const payload = await response.json();
+        if (!response.ok) {
+          askStatus.className = "error";
+          askStatus.textContent = messageFrom(payload);
+          return;
+        }
+        askStatus.textContent = payload.cached ? "Served from cache." : "";
+        document.querySelector("#answer").textContent = payload.response;
+        if (payload.weights && payload.weights.length === 2) {
+          const kind = payload.keyword_heavy ? "This question looks like a code or id, so keywords lead." : "This question is ordinary language, so meaning leads.";
+          document.querySelector("#mix").textContent = kind + " Search mix: keywords " + payload.weights[0] + ", meaning " + payload.weights[1] + ".";
+        }
+        const chunks = document.querySelector("#chunks");
+        for (const chunk of payload.chunks || []) {
+          const article = document.createElement("article");
+          article.className = "chunk";
+          const link = document.createElement("a");
+          link.href = chunk.source;
+          link.textContent = "Source " + chunk.index;
+          if (String(chunk.source).startsWith("http")) link.target = "_blank";
+          const text = document.createElement("p");
+          text.textContent = chunk.content;
+          article.append(link, text);
+          chunks.append(article);
+        }
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    loadFiles();
+  </script>
+</body>
+</html>

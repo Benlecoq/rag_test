@@ -4,4 +4,6 @@ __pycache__/
 .pytest_cache/
 embedding_cache/
 rag_demo_sources/
+uploads/
+data/
 *.pyc
