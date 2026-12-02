@@ -24,6 +24,12 @@ MANIFEST_PATH = DATA_DIR / "manifest.json"
 PARENTS_DIR = DATA_DIR / "parents"
 ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".py"}
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+# 15% overlap sits in the course's 10–20% band. Parents are what the model reads.
+# Children are what the vector index searches.
+PARENT_CHUNK_TOKENS = 800
+PARENT_OVERLAP_TOKENS = 120
+CHILD_CHUNK_TOKENS = 200
+CHILD_OVERLAP_TOKENS = 30
 
 _parent_splitter = None
 _child_splitter = None
@@ -35,10 +41,21 @@ def estimate_tokens(text: str) -> int:
 
 
 def ensemble_weights(question: str) -> tuple[bool, list[float]]:
-    """Digit-heavy questions favor BM25. The retriever list is [bm25, semantic]."""
-    keyword_heavy = any(char.isdigit() for char in question)
-    weights = [0.7, 0.3] if keyword_heavy else [0.4, 0.6]
-    return keyword_heavy, weights
+    """Codes favor BM25. Natural language favors vectors. Mixed stays even."""
+    from app.quality import ensemble_weights as guide_weights
+
+    return guide_weights(question)
+
+
+def content_digest(data: bytes, tenant: str, default_tenant: str) -> str:
+    """Same bytes stay one document for the default tenant.
+
+    Other tenants get their own id so a shared file does not cross the filter.
+    """
+    raw = hashlib.sha256(data).hexdigest()
+    if tenant == default_tenant:
+        return raw
+    return hashlib.sha256(f"{tenant}\0{raw}".encode()).hexdigest()
 
 
 def validate_upload(filename: str, size: int) -> str | None:
@@ -97,36 +114,51 @@ def _splitters():
         from langchain_text_splitters import RecursiveCharacterTextSplitter
 
         _parent_splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
-            encoding_name="cl100k_base", chunk_size=800, chunk_overlap=100
+            encoding_name="cl100k_base",
+            chunk_size=PARENT_CHUNK_TOKENS,
+            chunk_overlap=PARENT_OVERLAP_TOKENS,
         )
         _child_splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
-            encoding_name="cl100k_base", chunk_size=200, chunk_overlap=20
+            encoding_name="cl100k_base",
+            chunk_size=CHILD_CHUNK_TOKENS,
+            chunk_overlap=CHILD_OVERLAP_TOKENS,
         )
     return _parent_splitter, _child_splitter
 
 
-def make_parents(docs):
+def make_parents(docs, embed_documents=None):
+    from langchain_core.documents import Document
     from langchain_text_splitters import Language, MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 
     from app.monitoring import get_logger
+    from app.quality import document_name, semantic_groups
 
     parent_splitter, _ = _splitters()
     parents = []
     for doc in docs:
-        source = doc.metadata.get("source", "")
+        name = document_name(doc.metadata)
         try:
-            if source.endswith(".md"):
+            if name.endswith(".md"):
                 sections = MarkdownHeaderTextSplitter(
                     headers_to_split_on=[("#", "h1"), ("##", "h2"), ("###", "h3")]
                 ).split_text(doc.page_content)
                 for section in sections:
                     section.metadata = {**doc.metadata, **section.metadata}
                 parents.extend(parent_splitter.split_documents(sections))
-            elif source.endswith(".py"):
+            elif name.endswith(".py"):
                 splitter = RecursiveCharacterTextSplitter.from_language(
-                    language=Language.PYTHON, chunk_size=800, chunk_overlap=100
+                    language=Language.PYTHON,
+                    chunk_size=PARENT_CHUNK_TOKENS,
+                    chunk_overlap=PARENT_OVERLAP_TOKENS,
                 )
                 parents.extend(parent_splitter.split_documents(splitter.split_documents([doc])))
+            elif name.endswith(".txt") and embed_documents is not None:
+                groups = semantic_groups(doc.page_content, embed_documents)
+                if not groups:
+                    parents.extend(parent_splitter.split_documents([doc]))
+                else:
+                    for group in groups:
+                        parents.append(Document(page_content=group, metadata=dict(doc.metadata)))
             else:
                 parents.extend(parent_splitter.split_documents([doc]))
         except Exception:
@@ -172,6 +204,10 @@ class Corpus:
         self.bm25 = None
         self.parents: list = []
         self.manifest: list[dict] = []
+        from app.quality import RetrievalCache
+
+        self.retrieval_cache = RetrievalCache()
+        self._context_llm = None
         self._load_manifest()
         self._reload_memory()
         self._connect()
@@ -187,7 +223,12 @@ class Corpus:
             from langchain_openai import OpenAIEmbeddings
             from langchain_postgres import PGVector
 
-            raw = OpenAIEmbeddings(model=settings.embedding_model)
+            embedding_kwargs = {"model": settings.embedding_model}
+            # text-embedding-3 accepts a shorter vector. 1536 stays the default
+            # so an existing collection does not need to be re-embedded.
+            if "text-embedding-3" in settings.embedding_model and settings.embedding_dimensions:
+                embedding_kwargs["dimensions"] = settings.embedding_dimensions
+            raw = OpenAIEmbeddings(**embedding_kwargs)
             self.embeddings = CacheBackedEmbeddings.from_bytes_store(
                 underlying_embeddings=raw,
                 document_embedding_cache=LocalFileStore(settings.embedding_cache_dir),
@@ -206,7 +247,8 @@ class Corpus:
                 engine_args={"connect_args": {"connect_timeout": 5}},
             )
             try:
-                self._prepare_hnsw(event, text)
+                self._listen_ef_search(event)
+                self._ensure_indexes(text)
             except Exception as exc:
                 from app.monitoring import get_logger
 
@@ -227,10 +269,8 @@ class Corpus:
                 extra={"extra_data": {"error": self.error}},
             )
 
-    def _prepare_hnsw(self, event, text) -> None:
+    def _listen_ef_search(self, event) -> None:
         settings = get_settings()
-        m = int(settings.hnsw_m)
-        ef_construction = int(settings.hnsw_ef_construction)
         ef_search = int(settings.hnsw_ef_search)
         engine = self.vectorstore._engine
 
@@ -245,7 +285,51 @@ class Corpus:
 
         event.listen(engine, "connect", _on_connect)
         engine.dispose()
+
+    def _ensure_indexes(self, text=None) -> None:
+        """Give the embedding column a fixed size, then build HNSW.
+
+        pgvector refuses an HNSW index on an unsized vector column. Optional
+        halfvec is a second index; queries still use the float index.
+        """
+        from sqlalchemy import text as sql_text
+
+        from app.monitoring import get_logger
+        from app.quality import rls_statements
+
+        if text is None:
+            text = sql_text
+        settings = get_settings()
+        dims = int(settings.embedding_dimensions)
+        m = int(settings.hnsw_m)
+        ef_construction = int(settings.hnsw_ef_construction)
+        engine = self.vectorstore._engine
+        logger = get_logger()
         with engine.begin() as conn:
+            row = conn.execute(text(
+                """
+                SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted
+                FROM pg_catalog.pg_attribute a
+                JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public'
+                  AND c.relname = 'langchain_pg_embedding'
+                  AND a.attname = 'embedding'
+                  AND a.attnum > 0
+                  AND NOT a.attisdropped
+                LIMIT 1
+                """
+            )).first()
+            if row is None:
+                logger.info("Vector table is not created yet; HNSW waits for the first ingest")
+                return
+            formatted = str(row[0])
+            if formatted == "vector":
+                conn.execute(text(
+                    f"ALTER TABLE langchain_pg_embedding "
+                    f"ALTER COLUMN embedding TYPE vector({dims}) "
+                    f"USING embedding::vector({dims})"
+                ))
             conn.execute(text(
                 f"""
                 CREATE INDEX IF NOT EXISTS langchain_pg_embedding_hnsw_idx
@@ -254,6 +338,31 @@ class Corpus:
                 WITH (m = {m}, ef_construction = {ef_construction})
                 """
             ))
+        if settings.vector_quantization:
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text(
+                        f"""
+                        CREATE INDEX IF NOT EXISTS langchain_pg_embedding_hnsw_half_idx
+                        ON langchain_pg_embedding
+                        USING hnsw ((embedding::halfvec({dims})) halfvec_cosine_ops)
+                        WITH (m = {m}, ef_construction = {ef_construction})
+                        """
+                    ))
+            except Exception as exc:
+                logger.error(
+                    "Halfvec index was not created",
+                    extra={"extra_data": {"error": _safe_db_error(exc)}},
+                )
+        try:
+            with engine.begin() as conn:
+                for statement in rls_statements(settings.default_tenant):
+                    conn.execute(text(statement))
+        except Exception as exc:
+            logger.error(
+                "Row level security was not applied",
+                extra={"extra_data": {"error": _safe_db_error(exc)}},
+            )
 
     def embed_query(self, text: str) -> list[float]:
         if self.embeddings is None:
@@ -313,13 +422,30 @@ class Corpus:
         if self.parents:
             settings = get_settings()
             self.bm25 = BM25Retriever.from_documents(self.parents)
-            self.bm25.k = settings.k
+            self.bm25.k = settings.candidate_k
         else:
             self.bm25 = None
+        self.retrieval_cache.clear()
 
-    def list_documents(self) -> list[dict]:
+    def version(self, tenant: str) -> str:
+        from app.quality import visible_to_tenant
+
+        settings = get_settings()
+        hashes = [
+            entry["file_hash"]
+            for entry in self.manifest
+            if visible_to_tenant(entry, tenant, settings.default_tenant)
+        ]
+        return hashlib.sha256("\n".join(sorted(hashes)).encode()).hexdigest()[:16]
+
+    def list_documents(self, tenant: str | None = None) -> list[dict]:
+        from app.quality import visible_to_tenant
+
+        settings = get_settings()
         listed = []
         for entry in self.manifest:
+            if tenant is not None and not visible_to_tenant(entry, tenant, settings.default_tenant):
+                continue
             listed.append({
                 "file_hash": entry["file_hash"],
                 "filename": entry["filename"],
@@ -330,52 +456,187 @@ class Corpus:
             })
         return listed
 
+    def entry_for_stored_name(self, stored_name: str) -> dict | None:
+        for entry in self.manifest:
+            if entry.get("stored_name") == stored_name:
+                return entry
+        return None
+
     @property
     def document_count(self) -> int:
         return len(self.manifest)
 
-    def search(self, question: str, llm, use_multi_query: bool, use_compression: bool):
-        from langchain_classic.retrievers import (
-            ContextualCompressionRetriever,
-            EnsembleRetriever,
-            ParentDocumentRetriever,
+    def search(
+        self,
+        question: str,
+        llm,
+        use_multi_query: bool,
+        use_compression: bool,
+        tenant: str | None = None,
+        allow_rewrite: bool | None = None,
+    ):
+        from app.quality import (
+            coverage_documents,
+            dedupe_documents,
+            evidence_is_sufficient,
+            needs_full_coverage,
+            rewrite_query,
+            visible_to_tenant,
         )
-        from langchain_classic.retrievers.document_compressors import LLMChainExtractor
-        from langchain_classic.retrievers.multi_query import MultiQueryRetriever
-
-        keyword_heavy, weights = ensemble_weights(question)
-        if not self.ready or self.bm25 is None or self.vectorstore is None:
-            return [], keyword_heavy, weights
 
         settings = get_settings()
+        tenant = tenant or settings.default_tenant
+        rewrite_ok = settings.corrective_retrieval if allow_rewrite is None else allow_rewrite
+        keyword_heavy, weights = ensemble_weights(question)
+        if not self.ready or self.vectorstore is None:
+            return [], keyword_heavy, weights
+
+        cache_key = "|".join([
+            tenant,
+            self.version(tenant),
+            question.strip().lower(),
+            "1" if use_multi_query else "0",
+            "1" if use_compression else "0",
+            "1" if rewrite_ok else "0",
+            settings.embedding_model,
+            str(settings.embedding_dimensions),
+        ])
+        cached = self.retrieval_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        if needs_full_coverage(question):
+            docs = coverage_documents(
+                self.parents,
+                tenant,
+                settings.default_tenant,
+                settings.max_input_tokens,
+            )
+            result = (docs, keyword_heavy, weights)
+            self.retrieval_cache.set(cache_key, result)
+            return result
+
+        docs = self._hybrid_docs(question, llm, use_multi_query, tenant)
+        docs = [
+            doc for doc in dedupe_documents(docs)
+            if visible_to_tenant(doc.metadata, tenant, settings.default_tenant)
+        ]
+        ranked = self._rank(question, docs)
+        score = ranked[0][1] if ranked else 0.0
+        if (
+            not evidence_is_sufficient(score, settings.evidence_min_score)
+            and rewrite_ok
+            and llm is not None
+        ):
+            try:
+                rewritten = rewrite_query(question, lambda prompt: llm.invoke(prompt).content)
+            except Exception:
+                rewritten = ""
+            if rewritten:
+                second = self._hybrid_docs(rewritten, llm, False, tenant)
+                second = [
+                    doc for doc in dedupe_documents(second)
+                    if visible_to_tenant(doc.metadata, tenant, settings.default_tenant)
+                ]
+                ranked = self._rank(rewritten, second)
+                score = ranked[0][1] if ranked else 0.0
+        if not ranked or not evidence_is_sufficient(score, settings.evidence_min_score):
+            result = ([], keyword_heavy, weights)
+            self.retrieval_cache.set(cache_key, result)
+            return result
+
+        top = [doc for doc, _score in ranked[: settings.k]]
+        if use_compression and llm is not None and top:
+            top = self._compress(llm, question, top) or top
+        result = (top, keyword_heavy, weights)
+        self.retrieval_cache.set(cache_key, result)
+        return result
+
+    def _parents_for(self, tenant: str) -> list:
+        from app.quality import visible_to_tenant
+
+        settings = get_settings()
+        return [
+            doc for doc in self.parents
+            if visible_to_tenant(doc.metadata, tenant, settings.default_tenant)
+        ]
+
+    def _hybrid_docs(self, question: str, llm, use_multi_query: bool, tenant: str) -> list:
+        from langchain_classic.retrievers import EnsembleRetriever, ParentDocumentRetriever
+        from langchain_classic.retrievers.multi_query import MultiQueryRetriever
+        from langchain_community.retrievers import BM25Retriever
+
+        from app.monitoring import get_logger
+        from app.quality import visible_to_tenant
+
+        settings = get_settings()
+        parents = self._parents_for(tenant)
+        if not parents or self.vectorstore is None:
+            return []
+        bm25 = BM25Retriever.from_documents(parents)
+        bm25.k = settings.candidate_k
         _, child_splitter = _splitters()
+        vector_k = settings.candidate_k
+        if tenant == settings.default_tenant and any(
+            not visible_to_tenant(entry, tenant, settings.default_tenant)
+            for entry in self.manifest
+        ):
+            vector_k = settings.candidate_k * 4
+        search_kwargs = {"k": vector_k}
+        if tenant != settings.default_tenant:
+            search_kwargs["filter"] = {"tenant_id": tenant}
         semantic = ParentDocumentRetriever(
             vectorstore=self.vectorstore,
             docstore=self.store,
             child_splitter=child_splitter,
-            search_kwargs={"k": settings.k},
+            search_kwargs=search_kwargs,
         )
-        retriever = EnsembleRetriever(retrievers=[self.bm25, semantic], weights=weights)
-        if use_multi_query:
+        _keyword_heavy, weights = ensemble_weights(question)
+        retriever = EnsembleRetriever(retrievers=[bm25, semantic], weights=weights)
+        if use_multi_query and llm is not None:
             retriever = MultiQueryRetriever.from_llm(
                 retriever=retriever, llm=llm, include_original=True
             )
-        if use_compression:
-            retriever = ContextualCompressionRetriever(
-                base_retriever=retriever,
-                base_compressor=LLMChainExtractor.from_llm(llm),
-            )
-        docs = retriever.invoke(question)[: settings.k]
-        return docs, keyword_heavy, weights
+        try:
+            return list(retriever.invoke(question))
+        except Exception:
+            get_logger().exception("Hybrid search failed")
+            return []
 
-    def ingest_bytes(self, filename: str, data: bytes) -> dict:
+    def _rank(self, question: str, docs: list) -> list:
+        from app.quality import rerank_documents
+
+        if not docs:
+            return []
+        if not get_settings().rerank_enabled:
+            return [(doc, 1.0) for doc in docs]
+        try:
+            query_vector = self.embed_query(question)
+            vectors = self.embeddings.embed_documents([doc.page_content[:8000] for doc in docs])
+        except Exception:
+            query_vector = []
+            vectors = []
+        return rerank_documents(question, docs, vectors, query_vector)
+
+    def _compress(self, llm, question: str, docs: list) -> list:
+        from langchain_classic.retrievers.document_compressors import LLMChainExtractor
+
+        try:
+            compressed = LLMChainExtractor.from_llm(llm).compress_documents(docs, question)
+            return list(compressed)
+        except Exception:
+            return docs
+
+    def ingest_bytes(self, filename: str, data: bytes, tenant: str | None = None) -> dict:
         problem = validate_upload(filename, len(data))
         if problem:
             raise ValueError(problem)
         if not self.ready:
             raise RetrievalUnavailable(self.error or "Supabase is not available.")
 
-        digest = hashlib.sha256(data).hexdigest()
+        settings = get_settings()
+        tenant = tenant or settings.default_tenant
+        digest = content_digest(data, tenant, settings.default_tenant)
         existing = find_manifest_entry(self.manifest, digest)
         if existing:
             return {**self._public_entry(existing), "status": "already_ingested"}
@@ -393,14 +654,17 @@ class Corpus:
                 source=f"/files/{stored_name}",
                 stored_name=stored_name,
                 upload_path=path,
+                tenant=tenant,
             )
         except Exception:
             path.unlink(missing_ok=True)
             raise
 
-    def ingest_url(self, url: str) -> dict:
+    def ingest_url(self, url: str, tenant: str | None = None) -> dict:
         if not self.ready:
             raise RetrievalUnavailable(self.error or "Supabase is not available.")
+        settings = get_settings()
+        tenant = tenant or settings.default_tenant
         clean_url = public_http_url(url)
         from langchain_community.document_loaders import WebBaseLoader
 
@@ -411,7 +675,7 @@ class Corpus:
         data = text.encode("utf-8")
         if len(data) > MAX_UPLOAD_BYTES:
             raise ValueError("That page is larger than 10 MB of text.")
-        digest = hashlib.sha256(data).hexdigest()
+        digest = content_digest(data, tenant, settings.default_tenant)
         existing = find_manifest_entry(self.manifest, digest)
         if existing:
             return {**self._public_entry(existing), "status": "already_ingested"}
@@ -435,6 +699,7 @@ class Corpus:
                 source=clean_url,
                 stored_name=stored_name,
                 upload_path=path,
+                tenant=tenant,
             )
         except Exception:
             path.unlink(missing_ok=True)
@@ -457,12 +722,39 @@ class Corpus:
         self._save_manifest()
         self._reload_memory()
 
+    def _load_pdf(self, path: Path):
+        from langchain_community.document_loaders import PyPDFLoader
+
+        from app.monitoring import get_logger
+        from app.quality import pdf_needs_layout
+
+        logger = get_logger()
+        docs = None
+        try:
+            from langchain_community.document_loaders import PyMuPDFLoader
+
+            docs = PyMuPDFLoader(str(path)).load()
+        except Exception:
+            logger.exception("PyMuPDF could not read the PDF; trying PyPDF")
+        if docs and pdf_needs_layout(docs):
+            try:
+                from langchain_community.document_loaders import UnstructuredPDFLoader
+
+                laid_out = UnstructuredPDFLoader(str(path), mode="elements", strategy="fast").load()
+                if laid_out:
+                    return laid_out
+            except Exception:
+                logger.info("Unstructured PDF loader is unavailable; keeping PyMuPDF text")
+        if docs:
+            return docs
+        return PyPDFLoader(str(path)).load()
+
     def _load_file(self, path: Path, filename: str, stored_name: str):
-        from langchain_community.document_loaders import PyPDFLoader, TextLoader
+        from langchain_community.document_loaders import TextLoader
 
         extension = path.suffix.lower()
         if extension == ".pdf":
-            docs = PyPDFLoader(str(path)).load()
+            docs = self._load_pdf(path)
         else:
             docs = TextLoader(str(path), encoding="utf-8").load()
         for doc in docs:
@@ -474,12 +766,45 @@ class Corpus:
             doc.metadata["filename"] = Path(filename).name
         return docs
 
-    def _index_documents(self, docs, digest, filename, source, stored_name, upload_path: Path) -> dict:
+    def _complete_context(self, prompt: str) -> str:
+        from langchain_core.messages import HumanMessage
+        from langchain_openai import ChatOpenAI
+
+        settings = get_settings()
+        if self._context_llm is None:
+            self._context_llm = ChatOpenAI(
+                model=settings.primary_model,
+                temperature=0,
+                timeout=30,
+                max_retries=1,
+                max_tokens=120,
+            )
+        response = self._context_llm.invoke([HumanMessage(content=prompt)])
+        return response.content
+
+    def _index_documents(self, docs, digest, filename, source, stored_name, upload_path: Path, tenant: str) -> dict:
+        from langchain_core.documents import Document
+
+        from app.monitoring import get_logger
+        from app.quality import contextual_prefix, embedding_text
+
+        settings = get_settings()
         for doc in docs:
             doc.page_content = _strip_nul(doc.page_content)
             doc.metadata = _json_meta(doc.metadata)
+            doc.metadata["tenant_id"] = tenant
+        full_document = "\n\n".join(doc.page_content for doc in docs)
         _, child_splitter = _splitters()
-        parents = make_parents(docs)
+        embedder = None
+        # Sentence embeddings are a second paid pass. Skip them when each passage
+        # already gets one situating prefix.
+        if (
+            settings.semantic_chunking
+            and not settings.contextual_retrieval
+            and self.embeddings is not None
+        ):
+            embedder = self.embeddings.embed_documents
+        parents = make_parents(docs, embed_documents=embedder)
         if not parents:
             upload_path.unlink(missing_ok=True)
             raise ValueError("No text found in that file.")
@@ -489,7 +814,25 @@ class Corpus:
         parent_records = []
         for index, parent in enumerate(parents):
             parent_id = f"{digest}_parent_{index}"
+            original = parent.page_content
+            prefix = ""
+            if settings.contextual_retrieval:
+                prefix = contextual_prefix(
+                    original, full_document, filename, self._complete_context
+                )
+            if prefix or settings.late_chunking:
+                if prefix:
+                    parent.metadata["context_prefix"] = prefix
+                    parent.metadata["original_chunk"] = original
+                parent.page_content = embedding_text(
+                    filename,
+                    original,
+                    original,
+                    prefix,
+                    include_header=settings.late_chunking,
+                )
             parent.metadata["file_hash"] = digest
+            parent.metadata["tenant_id"] = tenant
             parent.metadata.setdefault("source", source)
             parent.metadata.setdefault("filename", filename)
             parent_records.append({
@@ -497,9 +840,23 @@ class Corpus:
                 "page_content": parent.page_content,
                 "metadata": _json_meta(parent.metadata),
             })
-            for child_index, child in enumerate(child_splitter.split_documents([parent])):
+            raw_parent = Document(page_content=original, metadata=dict(parent.metadata))
+            for child_index, child in enumerate(child_splitter.split_documents([raw_parent])):
                 child.metadata["doc_id"] = parent_id
                 child.metadata["file_hash"] = digest
+                child.metadata["tenant_id"] = tenant
+                raw_child = child.page_content
+                if prefix or settings.late_chunking:
+                    if prefix:
+                        child.metadata["context_prefix"] = prefix
+                        child.metadata["original_chunk"] = raw_child
+                    child.page_content = embedding_text(
+                        filename,
+                        original,
+                        raw_child,
+                        prefix,
+                        include_header=settings.late_chunking,
+                    )
                 children.append(child)
                 child_ids.append(f"{parent_id}_child_{child_index}")
 
@@ -512,6 +869,13 @@ class Corpus:
         try:
             self.vectorstore.create_tables_if_not_exists()
             self.vectorstore.create_collection()
+            try:
+                self._ensure_indexes()
+            except Exception as exc:
+                get_logger().error(
+                    "HNSW index was not created",
+                    extra={"extra_data": {"error": _safe_db_error(exc)}},
+                )
             self.vectorstore.add_documents(children, ids=child_ids)
         except Exception:
             parent_path.unlink(missing_ok=True)
@@ -526,6 +890,7 @@ class Corpus:
             "child_count": len(child_ids),
             "parent_ids": [record["id"] for record in parent_records],
             "child_ids": child_ids,
+            "tenant_id": tenant,
         }
         self.manifest.append(entry)
         self._save_manifest()

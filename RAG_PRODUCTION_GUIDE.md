@@ -203,6 +203,17 @@ Savings are illustrative, workload-dependent and not additive. Dimension reducti
 - Include request IDs and authorized user/tenant identifiers in appropriate logs; avoid sensitive content and high-cardinality metric labels.
 - Expose protected `/metrics` (Prometheus format if scraped by Prometheus) and `/cache/stats`; persist metrics outside the process. Configure retention and alerts.
 
+### Production monitoring — default stack
+
+- **Python logging:** Structured JSON logs emitted to stdout.
+- **Grafana Alloy:** Collect and forward logs and metrics.
+- **Grafana Loki:** Centralized log storage and search.
+- **Prometheus:** Numerical application and infrastructure metrics.
+- **Grafana:** Dashboards, monitoring and alerts.
+- **LangSmith:** Optional LLM-specific tracing and RAG evaluation.
+
+Prefer native hosting logs for simple applications and Grafana Cloud for scalable, centralized monitoring. Self-host for sensitive workloads. Redact confidential data before exporting logs and configure retention policies to control costs. Avoid Datadog unless its additional capabilities justify the expense.
+
 ## 13. Production API request flow
 
 Priority hierarchy: **Security → Cost optimization → Error handling → Monitoring**. All four apply throughout the request.
@@ -261,5 +272,205 @@ The course diagram groups model execution under output validation; keep them sep
 ---
 
 **Golden rule:** Optimize for the client's actual workload, not theoretical scale. Retrieve relevant, authorized evidence, fit it within a controlled budget, generate grounded answers, measure the results and improve only where necessary.
+
+## Long Context vs. RAG
+
+### Use Long Context when:
+- Document corpus is small (<50K tokens).
+- Query volume is low (<100 queries/day).
+- Entire document analysis is required.
+- Documents change frequently (no re-embedding overhead).
+- Simplicity is more important than cost optimization.
+
+### Use RAG when:
+- Document corpus is large (>100K tokens).
+- Query volume is high (thousands of queries/day).
+- Users ask about specific topics rather than entire documents.
+- Cost and latency matter.
+- Citations and source tracking are important.
+- Documents are relatively stable.
+
+### Hybrid Approach — Best of Both
+
+1. Use RAG to retrieve relevant candidate documents/chunks.
+2. Load larger sections or full documents into the LLM's context,
+   within the available token budget.
+3. Generate a detailed, context-aware answer with citations.
+
+Best for complex questions requiring both precise retrieval and
+deep document analysis.
+
+### Golden Rule
+
+It is not RAG vs. Long Context, but RAG AND Long Context.
+Use both strategically depending on query complexity, document
+size, latency requirements and budget.
+
+The token and query volume thresholds above are starting
+heuristics, not strict production limits.
+
+## Contextual Retrieval
+
+Standard chunking can cause chunks to lose important context from
+their original document. Contextual Retrieval solves this by adding
+document-specific context BEFORE embedding.
+
+### How it works
+
+1. Split the document into chunks.
+2. Provide the original document and each chunk to an LLM.
+3. Generate a short 1–2 sentence contextual prefix for each chunk.
+4. Prepend the generated context to the original chunk.
+5. Embed and index the enriched chunk.
+6. Combine contextual embeddings with BM25 hybrid search.
+
+### Example
+
+Original chunk:
+"The company's revenue increased by 15%."
+
+Contextualized chunk:
+"This section is from Apple's 2024 annual financial report,
+discussing European revenue performance.
+The company's revenue increased by 15%."
+
+### When to use
+
+- Documents contain important context in headers and titles.
+- Entities are referenced indirectly ("the company", "they", "it").
+- Documents come from multiple sources.
+- Technical, legal or financial documents require precise context.
+- Standard chunking produces ambiguous or incomplete chunks.
+- Retrieval accuracy is critical.
+
+### Production considerations
+
+- Cost: ~$0.01–0.05 per document for context generation.
+- One-time processing cost at indexing time for unchanged documents.
+- Latency: approximately 1–2 additional seconds per chunk during indexing.
+- Batch process documents offline to accelerate ingestion.
+- No additional LLM contextualization call at query time.
+- Storage: enriched chunks are approximately 20–30% larger.
+- Cache generated context to avoid unnecessary recomputation.
+- Regenerate context when source documents change.
+- Preserve original chunks and metadata for accurate citations.
+
+### Benefits
+
+- Reduces context loss caused by chunking.
+- Improves retrieval relevance and accuracy.
+- Reduces ambiguous search results.
+- Works well with BM25 and vector hybrid search.
+- Anthropic reported up to 67% fewer retrieval failures when
+  combining contextual embeddings, contextual BM25 and reranking.
+
+### Golden Rule
+
+Contextualize BEFORE embedding, not after retrieval.
+
+Contextual Retrieval enriches chunks during ingestion, whereas
+ContextualCompressionRetriever removes irrelevant information
+during retrieval. Both techniques can be combined.
+
+Cost, latency, storage and retrieval improvement figures are
+illustrative estimates, not guaranteed production benchmarks.
+
+## Late Chunking
+
+Traditional chunking splits documents before embedding, causing
+individual chunks to lose surrounding document context.
+
+Late Chunking preserves document-level context by contextualizing
+the entire document BEFORE producing individual chunk embeddings.
+
+### How it works
+
+Traditional chunking:
+Full document → Split text → Embed each chunk independently
+
+Late chunking:
+Full document → Generate contextualized token embeddings →
+Split token embeddings by chunk boundaries → Pool into chunk vectors
+
+Each chunk embedding retains information from the surrounding
+document, improving semantic retrieval.
+
+### Example
+
+Document: Steve Jobs founded Apple in 1976.
+
+Subsequent chunk: "He later founded NeXT Computer."
+
+- Traditional chunking: The embedding may not associate "He"
+  with Steve Jobs.
+- Late chunking: The embedding retains the surrounding context,
+  helping associate "He" with Steve Jobs.
+
+### When to use
+
+- Long and complex technical documents.
+- Documents with frequent pronoun references.
+- Documents with strong dependencies between sections.
+- When isolated chunks lose important semantic meaning.
+- When retrieval accuracy is critical.
+
+### Implementation options
+
+1. Native Late Chunking
+   - Jina Embeddings or specialized embedding models.
+   - Requires token-level embeddings and long-context support.
+   - Preserves document context during embedding.
+
+2. Contextual Retrieval
+   - Prepend LLM-generated context before embedding each chunk.
+   - Compatible with standard embedding models.
+   - Additional LLM cost during indexing.
+   - Alternative to native late chunking, not the same technique.
+
+3. ParentDocumentRetriever
+   - Search small chunks and retrieve larger parent sections.
+   - Restores context at retrieval time.
+   - Does not improve the original child embeddings.
+
+4. Overlap + Document Headers
+   - Use 10–20% chunk overlap.
+   - Prepend document titles or existing summaries to chunks.
+   - Simple, inexpensive, but limited context preservation.
+
+### Estimated retrieval accuracy improvements
+
+| Approach             | Improvement | Trade-off          |
+|----------------------|-------------|--------------------|
+| Overlapping chunks   | +3–5%       | Additional storage |
+| Contextual Retrieval | +15–20%     | LLM indexing cost  |
+| Late Chunking        | +10–12%     | Specialized model  |
+| Combined approaches  | +25–30%     | Higher complexity  |
+
+Figures are illustrative estimates from the course, not
+guaranteed or necessarily additive improvements.
+
+### Production recommendations
+
+- Start with contextual retrieval and meaningful chunk overlap.
+- Consider native late chunking with compatible embedding models.
+- Combine with ParentDocumentRetriever when larger context is needed.
+- Respect the embedding model's maximum context window.
+- Maintain embedding compatibility between indexing and querying.
+- Benchmark retrieval quality before increasing complexity.
+
+Standard OpenAI embeddings do not expose the token-level
+representations required for true late chunking.
+
+### Golden Rule
+
+- Traditional chunking: Split → Embed.
+- Late chunking: Contextualize tokens → Split → Pool.
+- Contextual Retrieval: Enrich chunks → Embed.
+- ParentDocumentRetriever: Retrieve small → Return larger context.
+
+These techniques are complementary and can be combined
+strategically to reduce context loss and retrieval failures.
+
+
 
 *Source note: consolidated from the supplied course screenshots and personal notes. Course percentages, costs, vector thresholds and tuning profiles are retained as heuristics, not independently verified benchmarks. The slide's claim that 90% of RAG projects fail is not treated as an established statistic. Checklists are targets, not a certification that the current application passes them. Clarifications on embedding compatibility, authorization, caching, observability and request ordering are implementation safeguards added to reconcile the notes.*

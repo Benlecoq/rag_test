@@ -3,6 +3,8 @@ import json
 import time
 from datetime import datetime, timezone
 from functools import wraps
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -28,14 +30,43 @@ class JSONFormatter(logging.Formatter):
         return json.dumps(log_obj)
 
 
+# Project root is the parent of app/. About 2 MB × 3 backups.
+_LOG_PATH = Path(__file__).resolve().parent.parent / "logs" / "app.jsonl"
+_LOG_MAX_BYTES = 2 * 1024 * 1024
+_LOG_BACKUP_COUNT = 3
+
+
+def _has_file_handler(logger: logging.Logger) -> bool:
+    return any(isinstance(handler, logging.FileHandler) for handler in logger.handlers)
+
+
+def _add_rotating_file_handler(logger: logging.Logger) -> None:
+    """Append the same JSON lines to logs/app.jsonl. Skip if a file handler exists."""
+    if _has_file_handler(logger):
+        return
+    _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    file_handler = RotatingFileHandler(
+        _LOG_PATH,
+        maxBytes=_LOG_MAX_BYTES,
+        backupCount=_LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(JSONFormatter())
+    logger.addHandler(file_handler)
+
+
 def get_logger(name: str = "production-api") -> logging.Logger:
-    """Create a structured JSON logger. Logs go to stdout for the host to collect."""
+    """Create a structured JSON logger.
+
+    Logs go to stdout and are appended to logs/app.jsonl.
+    """
     logger = logging.getLogger(name)
 
     if not logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(JSONFormatter())
         logger.addHandler(handler)
+        _add_rotating_file_handler(logger)
         level = logging.INFO
         try:
             from app.config import get_settings
@@ -45,6 +76,8 @@ def get_logger(name: str = "production-api") -> logging.Logger:
         except Exception:
             level = logging.INFO
         logger.setLevel(level if isinstance(level, int) else logging.INFO)
+    else:
+        _add_rotating_file_handler(logger)
 
     return logger
 

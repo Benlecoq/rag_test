@@ -2,7 +2,12 @@ import unittest
 
 from langchain_core.documents import Document
 
+from app.quality import apply_context, contextual_prefix, embedding_text, parse_relevance, route_retrieval
 from app.retrieval import (
+    CHILD_CHUNK_TOKENS,
+    CHILD_OVERLAP_TOKENS,
+    PARENT_CHUNK_TOKENS,
+    PARENT_OVERLAP_TOKENS,
     _strip_nul,
     ensemble_weights,
     estimate_tokens,
@@ -16,8 +21,73 @@ from app.config import get_settings
 
 
 class RagFoundationTests(unittest.TestCase):
+    def test_contextual_prefix_is_stored_with_the_chunk(self):
+        seen = {}
+
+        def complete(prompt):
+            seen["prompt"] = prompt
+            return "This passage is from the ACME annual report."
+
+        prefix = contextual_prefix(
+            "Revenue grew.",
+            "ACME annual report. Revenue grew.",
+            "ACME annual report",
+            complete,
+        )
+        combined = apply_context("Revenue grew.", prefix)
+        self.assertIn("Output ONLY the contextual prefix", seen["prompt"])
+        self.assertIn("ACME annual report", seen["prompt"])
+        self.assertIn("Revenue grew.", seen["prompt"])
+        self.assertTrue(combined.startswith("This passage is from the ACME annual report."))
+        self.assertIn("Revenue grew.", combined)
+
+    def test_failed_context_call_keeps_the_raw_chunk(self):
+        def complete(_prompt):
+            raise RuntimeError("model down")
+
+        prefix = contextual_prefix("Revenue grew.", "The full report.", "Report", complete)
+        self.assertEqual(prefix, "")
+        self.assertEqual(apply_context("Revenue grew.", prefix), "Revenue grew.")
+
+    def test_overlap_stays_in_the_ten_to_twenty_percent_band(self):
+        self.assertGreaterEqual(PARENT_OVERLAP_TOKENS / PARENT_CHUNK_TOKENS, 0.10)
+        self.assertLessEqual(PARENT_OVERLAP_TOKENS / PARENT_CHUNK_TOKENS, 0.20)
+        self.assertGreaterEqual(CHILD_OVERLAP_TOKENS / CHILD_CHUNK_TOKENS, 0.10)
+        self.assertLessEqual(CHILD_OVERLAP_TOKENS / CHILD_CHUNK_TOKENS, 0.20)
+
+    def test_child_embedding_uses_the_prefix_once(self):
+        text = embedding_text(
+            "report.pdf",
+            "ACME annual report\nHe co-founded the company.",
+            "He co-founded the company.",
+            "This passage is from the ACME annual report.",
+        )
+        self.assertTrue(text.startswith("[From: report.pdf]"))
+        self.assertIn("This passage is from the ACME annual report.", text)
+        self.assertEqual(text.count("ACME annual report"), 1)
+        self.assertIn("He co-founded the company.", text)
+
+    def test_child_embedding_uses_a_free_header_without_a_prefix(self):
+        text = embedding_text(
+            "report.pdf",
+            "ACME annual report\nHe co-founded the company.",
+            "He co-founded the company.",
+            "",
+        )
+        self.assertIn("[From: report.pdf]", text)
+        self.assertIn("ACME annual report", text)
+        self.assertIn("He co-founded the company.", text)
+
+    def test_router_rewrites_until_the_passages_are_relevant(self):
+        self.assertEqual(route_retrieval(0.2, 0, 0, 2), "rewrite")
+        self.assertEqual(route_retrieval(0.8, 2, 0, 2), "generate")
+        self.assertEqual(route_retrieval(0.2, 1, 2, 2), "generate")
+        self.assertEqual(route_retrieval(0.1, 0, 2, 2), "fallback")
+        self.assertEqual(parse_relevance("0.7"), 0.7)
+        self.assertEqual(parse_relevance("not a score"), 0.5)
+
     def test_nul_bytes_are_removed(self):
-        self.assertEqual(_strip_nul("invoice\x00total"), "invoicetotal")
+        self.assertEqual(_strip_nul("manual\x00section"), "manualsection")
 
     def test_estimate_tokens(self):
         self.assertEqual(estimate_tokens("one two three"), 4)
@@ -34,7 +104,7 @@ class RagFoundationTests(unittest.TestCase):
     def test_weights_favor_meaning_for_ordinary_language(self):
         heavy, weights = ensemble_weights("How does the hydraulic system work?")
         self.assertFalse(heavy)
-        self.assertEqual(weights, [0.4, 0.6])
+        self.assertEqual(weights, [0.3, 0.7])
 
     def test_make_parents_keeps_markdown_python_and_text(self):
         docs = [

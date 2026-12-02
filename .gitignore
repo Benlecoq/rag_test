@@ -7,3 +7,4 @@ rag_demo_sources/
 uploads/
 data/
 *.pyc
+logs/
