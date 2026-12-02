@@ -140,5 +140,79 @@ class RagFoundationTests(unittest.TestCase):
             public_http_url("file:///etc/passwd")
 
 
+class AgenticLoopTests(unittest.TestCase):
+    def _agent(self, search):
+        from unittest.mock import patch
+
+        from langchain_core.messages import AIMessage
+
+        from app.agent import ProductionAgent
+
+        def invoke(messages):
+            content = messages[-1].content
+            if "Relevance score" in content:
+                return AIMessage(content=search.scores.pop(0))
+            if "Rewritten query" in content:
+                search.rewrites += 1
+                return AIMessage(content="install langgraph pip")
+            return AIMessage(content="Install it with pip.")
+
+        with patch("app.agent.Corpus") as corpus_cls, patch("app.agent.ChatOpenAI") as llm_cls:
+            corpus = corpus_cls.return_value
+            corpus.ready = True
+            corpus.error = ""
+            corpus.search.side_effect = search
+            llm_cls.return_value.invoke.side_effect = invoke
+            return ProductionAgent()
+
+    def test_relevant_passages_go_straight_to_the_answer(self):
+        doc = Document(page_content="Install LangGraph with pip.", metadata={"source": "guide.md"})
+
+        def search(*_args, **_kwargs):
+            search.calls += 1
+            return [doc], False, [0.3, 0.7]
+
+        search.calls = 0
+        search.scores = ["0.9"]
+        search.rewrites = 0
+        result = self._agent(search).invoke("How do I install LangGraph?")
+        self.assertEqual(result["response"], "Install it with pip.")
+        self.assertEqual(search.calls, 1)
+        self.assertEqual(search.rewrites, 0)
+        self.assertEqual(result["sources"], ["guide.md"])
+
+    def test_weak_passages_are_rewritten_and_retrieved_again(self):
+        weak = Document(page_content="The weather is mild.", metadata={"source": "weather.md"})
+        useful = Document(page_content="Install LangGraph with pip.", metadata={"source": "guide.md"})
+        found = [[weak], [useful]]
+
+        def search(*_args, **_kwargs):
+            search.calls += 1
+            return found.pop(0), False, [0.3, 0.7]
+
+        search.calls = 0
+        search.scores = ["0.1", "0.9"]
+        search.rewrites = 0
+        result = self._agent(search).invoke("How do I install LangGraph?")
+        self.assertEqual(result["response"], "Install it with pip.")
+        self.assertEqual(search.calls, 2)
+        self.assertEqual(search.rewrites, 1)
+        self.assertEqual(result["sources"], ["guide.md"])
+
+    def test_no_relevant_passage_abstains_after_retries(self):
+        def search(*_args, **_kwargs):
+            search.calls += 1
+            return [], False, [0.3, 0.7]
+
+        search.calls = 0
+        search.scores = []
+        search.rewrites = 0
+        result = self._agent(search).invoke("How do I make pizza?")
+        self.assertIn("I don't have this information", result["response"])
+        self.assertTrue(result["abstained"])
+        self.assertEqual(search.calls, 3)
+        self.assertEqual(search.rewrites, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
